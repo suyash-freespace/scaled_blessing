@@ -170,15 +170,17 @@ param(
     #
     # 0x11 is US915 channel 0 (EU868 LC1) with a zero join stagger. The op-code's HIGH
     # nibble picks the join CHANNEL, not just a stagger slot - see RegionUS915.c - so a
-    # board blessed as station 3 only ever joins on channel 2. This moves it to channel 0
-    # and drops the wait, the best odds the op-code map offers.
+    # board blessed with 0x33 (slot 3) only ever joins on channel 2. This moves it to
+    # channel 0 and drops the wait, the best odds the op-code map offers.
     #
     # The AppKey, JoinEUI and region are written back byte for byte, so the LNS still
     # matches the device. Page 127 only, so the LoRaWAN NVM on page 126 survives and
     # DevNonce stays monotonic - a full re-bless would reset it.
     #
-    # The station confirms the op-code on its board before erasing anything, so a blank
-    # board, an already-secured board or the wrong board is refused rather than rewritten.
+    # The station checks the op-code on its board before erasing anything, so a blank
+    # board, an already-secured board or a page no blessing wrote is refused rather than
+    # rewritten. Any of the six rig op-codes is accepted: the code follows the station's
+    # rank in the run that blessed it, so a board from another slot is NOT detected.
     # A board left at 0x11 by an earlier failed retry is reset without a rewrite, so a
     # second retry costs no flash cycle.
     #
@@ -313,8 +315,9 @@ function Write-Diag {
     }
 }
 
-# Canonical station -> op-code map, shared with flash_device.ps1. Defines
-# $OPCODE_BY_STATION, $VALID_OPCODES, $VALID_STATIONS and the helpers.
+# Op-code table and the rule that picks a station's op-code, shared with
+# flash_device.ps1. Defines $OPCODE_BY_STATION, $VALID_OPCODES, $VALID_STATIONS,
+# Get-RunOpCodes and the other helpers.
 . (Join-Path $PSScriptRoot 'rig_layout.ps1')
 $OPCODE_BY_POSITION = $OPCODE_BY_STATION
 
@@ -475,9 +478,10 @@ $problems = @()
 if ($cols -notcontains 'SerialNumber') {
     $problems += "missing required column 'SerialNumber' (found: $($cols -join ', '))"
 }
-# Prefer Position: it is the rig's own identifier and pins the op-code to the
-# canonical layout, so an operator cannot silently pair a position with the wrong
-# frequency plan or stagger slot. OpCode stays accepted for one-off overrides.
+# Prefer Position: it is the rig's own identifier for the physical station. An OpCode
+# column is still accepted and must match the station's fixed code, but it only names
+# the station (its low nibble). The code written to a board follows the station's rank
+# in the run - see "Op-codes for this run" below.
 if (($cols -notcontains 'Position') -and ($cols -notcontains 'OpCode')) {
     $problems += "need a 'Position' column (1-6, preferred) or an explicit 'OpCode' column (found: $($cols -join ', '))"
 }
@@ -529,14 +533,14 @@ foreach ($r in $rows) {
     }
 }
 
-# Duplicate probes would fight over one device; duplicate op-codes would give two
-# devices the same join-stagger slot, which is exactly the collision the stagger exists
-# to prevent - and on the same frequency plan they would transmit on top of each other.
+# Duplicate probes would fight over one device. A duplicate fixed op-code means two
+# rows for the same physical station, so the station would be selected twice and its
+# status file written by two processes.
 foreach ($dup in ($rows | Group-Object SerialNumber | Where-Object { $_.Count -gt 1 })) {
     $problems += "SerialNumber $($dup.Name) appears $($dup.Count) times"
 }
 foreach ($dup in ($rows | Group-Object OpCode | Where-Object { $_.Count -gt 1 })) {
-    $problems += "OpCode $($dup.Name) appears $($dup.Count) times - those devices would share a join-stagger slot"
+    $problems += "OpCode $($dup.Name) appears $($dup.Count) times - those rows name the same station"
 }
 
 if ($problems.Count -gt 0) {
@@ -587,6 +591,25 @@ if ($RetryAsStation1 -and @($rows).Count -gt 1) {
         ((@($rows | ForEach-Object { [Convert]::ToInt32($_.OpCode, 16) -band 0x0F }) | Sort-Object) -join ', '))
     exit 1
 }
+
+# --- Op-codes for this run ----------------------------------------------
+# The op-code follows each station's RANK in this run, not its physical number. The
+# selected stations are sorted low to high, and the Nth one gets slot N's code: 0x11,
+# 0x22, 0x33, 0x14, 0x25, 0x36. So -Stations 1,4 gives station 1 0x11 and station 4
+# 0x22, and a full six-station run gives exactly the fixed table. Each slot is used once
+# per run, so every board still gets its own join stagger.
+#
+# Each child receives the same list as -RunStations and works out its own code with the
+# same helper, Get-RunOpCodes. This map feeds the launch table, the status seed and the
+# log names, so all three show the code the child actually writes.
+#
+# $r.OpCode keeps the device list's FIXED code from here on. It only names the physical
+# station, through its low nibble, and is never written to a board.
+#
+# Under -RetryAsStation1 the run is one station, so its slot is 1 and its code 0x11,
+# which is the code the retry writes.
+$runStations = @($rows | ForEach-Object { [Convert]::ToInt32($_.OpCode, 16) -band 0x0F } | Sort-Object)
+$runOpCodes  = Get-RunOpCodes -Stations $runStations
 
 # --- Parse -Keys --------------------------------------------------------
 # station -> @{ AppKey; JoinEui }. Validated here rather than in the child so a bad
@@ -639,12 +662,20 @@ if ($Keys) {
 # --- Build the launch plan ----------------------------------------------
 $plan = @()
 foreach ($r in $rows) {
-    # Pass the station, not the op-code: flash_device.ps1 derives the op-code from the
-    # same shared map, so there is one place that decides station -> op-code. The probe
-    # serial is passed explicitly so the child never has to re-read the device list.
+    # Pass the station and the run's station list, not the op-code: flash_device.ps1
+    # works out its own code with Get-RunOpCodes, the helper that built $runOpCodes
+    # above, so there is one place that decides the op-code. -Station stays the PHYSICAL
+    # station, because the child names itself with it in station<N>.json, which the front
+    # end reads. The probe serial is passed explicitly so the child never has to re-read
+    # the device list.
+    #
+    # The list is sent as one token, "1,4", with no spaces: Start-Process joins the
+    # arguments with spaces, so "1, 4" would split into two arguments.
     $station = ($r.OpCode | ForEach-Object { [Convert]::ToInt32($_, 16) -band 0x0F })
+    $opCode  = $runOpCodes[$station]
     $statusFile = Join-Path $StatusDir ("station{0}.json" -f $station)
-    $a = @('-Station', $station, '-SerialNumber', $r.SerialNumber, '-Product', $Product,
+    $a = @('-Station', $station, '-RunStations', ($runStations -join ','),
+           '-SerialNumber', $r.SerialNumber, '-Product', $Product,
            '-Freq', $Freq, '-VerdictTimeoutSec', $VerdictTimeoutSec,
            '-VerdictPollMs', $VerdictPollMs,
            '-StatusFile', $statusFile)
@@ -681,11 +712,11 @@ foreach ($r in $rows) {
         if ($FirmwarePath) { $a += @('-FirmwarePath', $FirmwarePath) }
     }
 
-    $opCodeValue = [Convert]::ToInt32($r.OpCode, 16)
+    $opCodeValue = [Convert]::ToInt32($opCode, 16)
     $plan += [pscustomobject]@{
         Station      = $station
         SerialNumber = $r.SerialNumber
-        OpCode       = $r.OpCode
+        OpCode       = $opCode
         FreqPlan     = ($opCodeValue -shr 4) -band 0x0F
         Slot         = $opCodeValue -band 0x0F
         StaggerMs    = ((($opCodeValue -band 0x0F) - 1) * 2000)
@@ -695,8 +726,8 @@ foreach ($r in $rows) {
                          elseif ($stationKeys.ContainsKey($station)) { 'given' }
                          else { 'default' })
         Args         = $a
-        Log          = Join-Path $LogDir ("{0}_{1}.log" -f $r.SerialNumber, $r.OpCode)
-        ErrLog       = Join-Path $LogDir ("{0}_{1}.err.log" -f $r.SerialNumber, $r.OpCode)
+        Log          = Join-Path $LogDir ("{0}_{1}.log" -f $r.SerialNumber, $opCode)
+        ErrLog       = Join-Path $LogDir ("{0}_{1}.err.log" -f $r.SerialNumber, $opCode)
         StatusFile   = $statusFile
         Process      = $null
         ExitCode     = $null
@@ -1111,7 +1142,9 @@ if ($Json) {
     # nulls stay null rather than becoming "".
     #
     # Deliberately NOT included, because the consumer derives them itself:
-    #   opCode  - fixed per station by rig_layout.ps1
+    #   opCode  - kept out so the document does not change. It is NOT fixed per station
+    #             any more: it follows the station's rank in the run (Get-RunOpCodes).
+    #             Read it from station<N>.json, which carries the code actually written.
     #   faults  - decoded from the verdict bits
     #   result  - prose; exitCode carries the same classification as a number
     # The terminal tables still show all three; this is the machine feed only.

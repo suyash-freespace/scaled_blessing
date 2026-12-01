@@ -112,21 +112,34 @@ the overall timeout.
 
 ## 3. Rig layout
 
-The op-code written to `0x0803F800` identifies the station to the firmware. The **low
-nibble is the physical station**. The high nibble selects the frequency plan.
+The op-code written to `0x0803F800` gives the device its slot in the run. The **low
+nibble is the slot**. The high nibble selects the frequency plan.
 
-The frequency plan is the **join channel**, not only a stagger group. `RegionUS915.c`
-uses it to pick the channel the device joins on. A board blessed as station 3 joins only
-on channel 2. On EU868, plan 1 is LC1.
+**The op-code follows the station's rank in the run, not its physical station number.**
+`bless_rig.ps1` sorts the selected stations from low to high. The 1st station gets slot 1,
+the 2nd station gets slot 2, and so on.
 
-| Station | Op-code | Frequency plan | Join stagger |
-|---------|---------|----------------|--------------|
+| Slot | Op-code | Frequency plan | Join stagger |
+|------|---------|----------------|--------------|
 | 1 | `0x11` | 1 | 0 ms |
 | 2 | `0x22` | 2 | 2000 ms |
 | 3 | `0x33` | 3 | 4000 ms |
 | 4 | `0x14` | 1 | 6000 ms |
 | 5 | `0x25` | 2 | 8000 ms |
 | 6 | `0x36` | 3 | 10000 ms |
+
+| `-Stations` | Op-codes written |
+|-------------|------------------|
+| `1,4` | Station 1 gets `0x11`. Station 4 gets `0x22`. |
+| `2,5` | Station 2 gets `0x11`. Station 5 gets `0x22`. |
+| `4,1` | The same as `1,4`. The list is sorted. |
+| `3` | Station 3 gets `0x11`. |
+| `1,2,3,4,5,6` | The full table. Station N gets slot N. |
+| Not given | Every row in the device list, ranked the same way. |
+
+The frequency plan is the **join channel**, not only a stagger group. `RegionUS915.c`
+uses it to pick the channel the device joins on. A board with `0x33` joins only on
+channel 2. On EU868, plan 1 is LC1.
 
 The firmware derives both values from the same byte:
 
@@ -135,9 +148,22 @@ freq_code = (op_code >> 4) & 0x0F
 delay_ms  = ((op_code & 0x0F) - 1) * 2000
 ```
 
-Stations 1/4, 2/5 and 3/6 share a frequency plan on purpose. What stops them from
-transmitting on top of each other is the join stagger. **Do not reassign op-codes.**
-`rig_layout.ps1` is the single source of truth and every script derives from it.
+Slots 1/4, 2/5 and 3/6 share a frequency plan on purpose. What stops them from
+transmitting on top of each other is the join stagger. Each slot is used once per run, so
+every board in a run has its own stagger. A run of three boards or fewer puts each board
+on its own frequency plan.
+
+**Do not edit the op-code table.** `rig_layout.ps1` is the single source of truth.
+`Get-RunOpCodes` in that file is the only code that picks a station's op-code.
+`bless_rig.ps1` uses it for its launch table. Each `flash_device.ps1` child uses it with
+the station list it gets in `-RunStations`, to pick the code it writes.
+
+`flash_device.ps1` called without `-RunStations` uses the station's fixed code from the
+table. For example, station 4 gets `0x14`.
+
+**Run one blessing or retry at a time.** Every run puts its lowest station on `0x11`, and
+every retry uses `0x11`. Two runs at the same time would join on the same channel with no
+stagger. The front end allows only one run or retry at a time.
 
 `0x11` is the best join configuration in this map: channel 0 and no stagger. The join
 retry moves a device to `0x11` for that reason. See section 9.
@@ -148,7 +174,7 @@ retry moves a device to `0x11` for that reason. See section 9.
 
 | File | Role |
 |------|------|
-| `rig_layout.ps1` | Station to op-code map plus helpers. Dot-sourced by the other scripts. |
+| `rig_layout.ps1` | Op-code table, `Get-RunOpCodes` (the op-code rule for a run), and helpers. Dot-sourced by the other scripts. |
 | `flash_device.ps1` | Per-device primitive. One probe, one device, start to finish. Also runs the join retry. |
 | `bless_rig.ps1` | Fan-out and monitor. One child process per selected station. Owns `-Secure` and `-RetryAsStation1`. |
 | `scan_rig.ps1` | Read-only bench scan. Reports each device's DevEUI. |
@@ -164,7 +190,7 @@ bless.bat  --> bless_rig.ps1 --> flash_device.ps1   (one process per station)
 scan.bat   --> scan_rig.ps1                      (in process, no child spawn)
                release_device.ps1                   (in process, no child spawn, no .bat)
 
-rig_layout.ps1 is dot-sourced by all four scripts (station -> op-code, one definition)
+rig_layout.ps1 is dot-sourced by all four scripts (op-code table and rule, one definition)
 ```
 
 All four scripts call `STM32_Programmer_CLI.exe`, for different jobs.
@@ -187,13 +213,13 @@ Position,SerialNumber
 |--------|----------|---------|
 | `Position` | Yes, or `OpCode` instead | Physical station, 1 to 6. Preferred. |
 | `SerialNumber` | Yes | ST-LINK probe serial. |
-| `OpCode` | No | Explicit override. Must match the station's canonical op-code. |
+| `OpCode` | No | Names the station by its low nibble. Must match the station's fixed op-code. It is not the code written to the board. |
 | `AppKey` | No | Per-device AppKey, 32 hex characters. |
 | `JoinEui` | No | Per-device JoinEUI, 16 hex characters. |
 | `Region` | No | Per-device region name. |
 
-Prefer `Position`. It pins the op-code to the canonical layout, so an operator cannot pair
-a station with the wrong frequency plan or stagger slot.
+Prefer `Position`. It names the physical station directly. The op-code written to each
+board follows the station's rank in the run. See section 3.
 
 Get probe serials with `STM32_Programmer_CLI.exe -c port=SWD mode=HOTPLUG`. That output is
 reliable. `-l` can garble serials on this host.
@@ -343,12 +369,15 @@ Drop `-Json` for the operator view, which prints a securing table after the summ
 
 ### Live output
 
+This run selected stations 3 and 4. Station 3 is 1st in the run, so it gets `0x11`.
+Station 4 is 2nd, so it gets `0x22`.
+
 ```
-  launched station 3 SN 0050002A3234510836303532 opcode 0x33 -> pid 31240
-  launched station 4 SN 003F00253234510733353533 opcode 0x14 -> pid 27860
+  launched station 3 SN 0050002A3234510836303532 opcode 0x11 -> pid 31240
+  launched station 4 SN 003F00253234510733353533 opcode 0x22 -> pid 27860
 
   [12:11:39] station 3  LAUNCH       running process starting
-  [12:11:41] station 4  KEYS         running writing op-code 0x14, AppKey, JoinEUI, region US915
+  [12:11:41] station 4  KEYS         running writing op-code 0x22, AppKey, JoinEUI, region US915
   [12:11:50] station 3  WAIT_VERDICT running DUT running; last read 0x00005776
   [12:12:10] station 3  DONE         passed  DUT PASS
   [12:12:12] station 4  DONE         passed  DUT PASS
@@ -402,7 +431,7 @@ refused with exit 1, before any device is touched:
 - A row with an empty `SerialNumber`, or with neither a `Position` nor an `OpCode`.
 - An `OpCode` outside the canonical set.
 - A duplicate `SerialNumber`. Two processes would fight over one probe.
-- A duplicate `OpCode`. Two devices would share a join-stagger slot.
+- A duplicate `OpCode`. Two rows name the same station.
 - A requested station with no row in the list.
 
 ### `-Keys` and key precedence
@@ -585,9 +614,13 @@ Each of these refuses the retry with exit 1. Nothing is written.
 
 - The two page reads disagree. Drop `-Freq` to 8000 and try again.
 - The op-code reads `0xFFFFFFFF`. The board is blank or already secured. Bless it fully.
-- The op-code is not this station's op-code and not `0x11`. The wrong board is in the slot.
+- The op-code is not one of the six rig op-codes. The page was not written by a blessing.
 - The AppKey reads all `0xFF` or all `0x00`. The page holds no key material.
 - The region byte is above 9. The page is not intact.
+
+The retry accepts any of the six op-codes. A board's code depends on the run that blessed
+it, so station 4 can hold `0x14` or `0x22`. For this reason the retry cannot detect a board
+from another slot.
 
 A board that already holds `0x11` from an earlier retry is reset without a rewrite. A
 second retry therefore costs no flash erase cycle.
@@ -794,7 +827,8 @@ parameters are parsed by hand.
 
 | Parameter | Default | Purpose |
 |-----------|---------|---------|
-| `-Station` | `1` | Rig station 1 to 6. Sets the op-code and resolves the probe. |
+| `-Station` | `1` | Physical rig station 1 to 6. Names the station in the status file and resolves the probe. Without `-RunStations`, it also sets the op-code. |
+| `-RunStations` | none | Every station in the run, for example `1,4`. Sent by `bless_rig.ps1`. The op-code follows this station's rank in the sorted list. See section 3. |
 | `-AppKey` | `2B7E151628AED2A6ABF7158809CF4F3C` | 32 hex characters, MSB first, as the LNS shows it. |
 | `-JoinEui` | `0E0D0D010E01020E` | 16 hex characters, MSB first. |
 | `-Region` | `US915` | One of the ten supported region names. |
@@ -1232,8 +1266,10 @@ caller can parse unconditionally whenever the exit code is 0.
 `verdict` is `""` when no verdict word was read. `exitCode` then says why. `killed` marks a
 station stopped by `-OverallTimeoutSec`, the one case where `exitCode` can be `null`.
 
-`opCode`, `faults` and `result` are left out on purpose, because the consumer derives them.
-The op-code is fixed per station by `rig_layout.ps1`. The faults are decoded from the
+`opCode`, `faults` and `result` are left out on purpose.
+The op-code is not fixed per station. It follows the station's rank in the run (section
+3), so a consumer cannot derive it from the station number. Read it from
+`station<N>.json`. The faults are decoded from the
 verdict bits. The result is prose, and `exitCode` carries the same classification as a
 number. The terminal tables still show all three.
 
@@ -1388,8 +1424,9 @@ These are the places where a tidy-looking change breaks the rig silently.
 
 | Rule | Why |
 |------|-----|
-| Do not reassign station op-codes. | The low nibble sets the join stagger. Changing it to spread the frequency plans breaks collision avoidance. |
-| Keep `rig_layout.ps1` the only station-to-op-code map. | Two copies drift, and a device gets the wrong plan or slot. |
+| Do not edit the op-code table. | The low nibble sets the join stagger. Changing it to spread the frequency plans breaks collision avoidance. |
+| Keep `Get-RunOpCodes` in `rig_layout.ps1` the only code that picks an op-code. | Two copies drift, and the launch table no longer matches the code on the board. |
+| Pass the physical station in `-Station`, and the run in `-RunStations`. | The child writes `-Station` into `station<N>.json`, and the front end reads it. A rank in `-Station` shows the result in the wrong station. |
 | Keep AppKey and JoinEUI byte-reversed on the factory page. | `keys_update.c` reads them backwards. Natural order gives a device that provisions and never joins. |
 | Write the region at offset `0x30`. | That is the address the firmware reads. `0x0803F840` is not. |
 | Keep the DevEUI byte order identical in `flash_device.ps1` and `scan_rig.ps1`. | Two copies exist because the scan reads the UID in process. A wrong order produces a plausible-looking wrong DevEUI and no error. |
@@ -1443,7 +1480,7 @@ These are the places where a tidy-looking change breaks the rig silently.
 | Retry refused: `-Keys cannot be combined with -RetryAsStation1` | Drop `-Keys`, `-Region` or `-FirmwarePath`. A retry keeps the keys on the board. |
 | Retry refused: `factory page read is not stable` | Two page reads disagreed. Drop `-Freq` to 8000 and retry. Nothing was written. |
 | Retry refused: `has no factory page` | The op-code reads `0xFFFFFFFF`. The board is blank or already secured. Bless it fully. |
-| Retry refused: `expects op-code ..., but the board holds ...` | The wrong board is in the slot, or it was blessed for another station. |
+| Retry refused: `which is not a rig op-code` | The op-code is not one of the six. The page was not written by a blessing. Bless it fully. |
 | Retry exit 3 at step `REKEY` | The page rewrite failed. If the message says `THE PAGE IS ERASED`, the board has no keys. Bless it fully. |
 | A retry reports a PIR fault on a good board | Nobody triggered the PIR during the 7.5 s window. Retry again with an operator at the bench. |
 | Release: `RDP did not regress` | The device may still be locked. Try the STM32CubeProgrammer GUI. |

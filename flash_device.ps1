@@ -35,8 +35,14 @@
     never rewritten, because a board that failed only its join already holds both.
 
 .PARAMETER Station
-    Physical rig station 1-6. Sets the op-code via rig_layout.ps1 and, if
-    rig_devices.csv is present, resolves the ST-LINK serial for that slot.
+    Physical rig station 1-6. If rig_devices.csv is present, resolves the ST-LINK
+    serial for that slot. It is also the station named in the status file and the log.
+    On its own it sets the op-code via rig_layout.ps1, as station 4 -> 0x14.
+
+.PARAMETER RunStations
+    Optional. Every station in this run, e.g. "1,4". bless_rig.ps1 sends it. With it, the
+    op-code follows this station's rank in the sorted list (Get-RunOpCodes), so station 4
+    in "1,4" writes 0x22. Without it, the op-code is the station's fixed one.
 
 .PARAMETER AppKey
     32 hex chars MSB-first, as the LNS shows it. Stored byte-reversed (see below).
@@ -51,6 +57,9 @@
 .EXAMPLE
     .\flash_device.ps1 -Station 1
     .\flash_device.ps1 -Station 2 -AppKey <32 hex> -JoinEui <16 hex> -Region EU868
+
+    # Station 4 in a run on stations 1 and 4: 2nd in the run, so op-code 0x22
+    .\flash_device.ps1 -Station 4 -RunStations 1,4
 
     # Retry the join on an already-blessed station. Writes nothing.
     .\flash_device.ps1 -Station 3 -RetryAsStation1
@@ -67,6 +76,18 @@
 #>
 param(
     [int]$Station = 1,
+
+    # Every station in this run, as bless_rig.ps1 selected them, e.g. "1,4". Sent by
+    # bless_rig.ps1 only. The op-code follows this station's rank in the list, sorted low
+    # to high: with "1,4", station 1 writes 0x11 and station 4 writes 0x22. See
+    # Get-RunOpCodes in rig_layout.ps1, which bless_rig.ps1 uses for its launch table too.
+    #
+    # Omit it and the op-code is the station's fixed one, exactly as before: station 4
+    # writes 0x14. A direct call such as -ReadDevEuiOnly is unaffected.
+    #
+    # [string], NOT [int[]], for the same reason as bless_rig.ps1's -Stations: under
+    # "powershell.exe -File", "1,4" coerced to an int silently becomes 14. Parsed by hand.
+    [string]$RunStations,
     [ValidatePattern('^[0-9A-Fa-f]{32}$')][string]$AppKey = '2B7E151628AED2A6ABF7158809CF4F3C',
     [ValidatePattern('^[0-9A-Fa-f]{16}$')][string]$JoinEui = '0E0D0D010E01020E',
     [ValidateSet('AS923','AU915','CN470','CN779','EU433','EU868','KR920','IN865','US915','RU864')]
@@ -107,8 +128,8 @@ param(
     #
     # 0x11 means US915 channel 0 (EU868 LC1) and a zero join stagger. The op-code's HIGH
     # nibble selects the join channel, not just a stagger slot - see RegionUS915.c - so a
-    # board blessed as station 3 only ever joins on channel 2. This moves it to channel 0
-    # and drops the wait, which is the best odds the op-code map offers.
+    # board blessed with 0x33 (slot 3) only ever joins on channel 2. This moves it to
+    # channel 0 and drops the wait, which is the best odds the op-code map offers.
     #
     # The AppKey, JoinEUI and region are written back byte for byte, so the LNS still
     # matches the device.
@@ -429,8 +450,30 @@ function Invoke-VerdictPoll {
 }
 
 try {
-    $opCode = Get-StationOpCode -Station $Station     # station 1 -> 0x11, 2 -> 0x22, ...
+    # Op-code. With -RunStations it follows this station's rank in the run; without it,
+    # the station's fixed code. Checked here, before the probe is touched, so a bad list
+    # fails as a setup error (exit 1) and never reaches the erase.
+    if ($RunStations) {
+        $runList = @()
+        foreach ($tok in ($RunStations -split '[,\s]+')) {
+            if (-not $tok) { continue }
+            $n = 0
+            if (-not [int]::TryParse($tok, [ref]$n) -or $VALID_STATIONS -notcontains $n) {
+                throw "-RunStations '$RunStations' has '$tok', which is not a station ($($VALID_STATIONS -join ', '))."
+            }
+            if ($runList -contains $n) { throw "-RunStations '$RunStations' lists station $n more than once." }
+            $runList += $n
+        }
+        if ($runList -notcontains $Station) {
+            throw "-RunStations '$RunStations' does not include this station ($Station)."
+        }
+        $opCode = (Get-RunOpCodes -Stations $runList)[$Station]   # "1,4": 1 -> 0x11, 4 -> 0x22
+    }
+    else {
+        $opCode = Get-StationOpCode -Station $Station             # station 4 -> 0x14
+    }
     $script:OpCode = $opCode
+    $slot = [Convert]::ToInt32($opCode, 16) -band 0x0F            # the low nibble is the slot
     Write-Status -Step 'START' -Message 'resolving station and probe'
     # Checked here, ahead of the erase, so a missing image cannot leave a wiped device.
     # Skipped for -ReadDevEuiOnly: that path never flashes, so requiring an image would
@@ -452,7 +495,7 @@ try {
     $connect = "port=SWD freq=$Freq mode=UR"
     if ($SerialNumber) { $connect += " sn=$SerialNumber" }
 
-    "Station $Station  product $Product  opcode $opCode  region $Region  freq $Freq"
+    "Station $Station  slot $slot  product $Product  opcode $opCode  region $Region  freq $Freq"
     if ($SerialNumber) { "ST-LINK $SerialNumber" }
 
     # ---- 1. DevEUI, before anything is erased --------------------------------
@@ -499,9 +542,9 @@ try {
         # LNS no longer matches - a board that then fails its join forever and looks
         # exactly like a gateway fault. Two matching reads is the cheapest guard there is.
         #
-        # It also confirms the board is the blessed one this station expects. An operator
-        # can point a retry at a blank board, an already-secured board, or the wrong board
-        # entirely, and all three look identical once the page has been erased.
+        # It also confirms the board holds a page a blessing wrote. An operator can point a
+        # retry at a blank board or an already-secured board, and both look identical to a
+        # good one once the page has been erased.
         Write-Status -Step 'OPCODE' -Message 'reading the factory page'
         $wordCount = $FACTORY_PAGE_LEN / 4
         $read1 = Read-Words -Address $FACTORY_PAGE -Count $wordCount
@@ -514,19 +557,21 @@ try {
         }
 
         $onDevice = $read1[0]
-        $expected = [Convert]::ToUInt32($opCode, 16)
-        # A board forced to 0x11 by an EARLIER retry no longer carries its station's
-        # op-code. Accept it, or a second retry on the same board would be refused as
-        # "the wrong board in this slot".
+        # Any of the six rig op-codes is accepted. The code on a board follows its rank in
+        # the run that blessed it, so station 4 holds 0x14 after a full-rig run and 0x22
+        # after a run on stations 1,4. This station cannot know which run that was, so it
+        # can no longer tell a board from another slot. 0x11, left by an EARLIER retry, is
+        # in the set too, so a second retry on the same board is accepted.
+        $rigOpCodes = @($VALID_OPCODES | ForEach-Object { [Convert]::ToUInt32($_, 16) })
         $alreadyForced = ($onDevice -eq [uint32]$RETRY_OPCODE)
 
         if ($onDevice -eq [uint32]::MaxValue) {
             throw ("station $Station has no factory page: the op-code at 0x{0:X8} reads 0xFFFFFFFF. " -f $FACTORY_PAGE) +
                   "The board is blank or already secured, so a join retry cannot work. Bless it fully instead."
         }
-        if (-not $alreadyForced -and $onDevice -ne $expected) {
-            throw ("station $Station expects op-code $opCode, but the board holds 0x{0:X8}. " -f $onDevice) +
-                  "The wrong board is in this slot, or it was blessed for another station."
+        if ($rigOpCodes -notcontains $onDevice) {
+            throw ("station $Station holds op-code 0x{0:X8}, which is not a rig op-code ({1}). " -f $onDevice, ($VALID_OPCODES -join ', ')) +
+                  "The factory page was not written by a blessing. Bless it fully instead."
         }
 
         if ($alreadyForced) {

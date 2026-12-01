@@ -153,7 +153,7 @@ write-off. It then needs a full re-bless.
 
 A device that passed its hardware and failed only its join does not need a full re-bless.
 Its firmware and keys are correct. The retry changes one thing: it moves the device to
-station 1's op-code, `0x11`.
+op-code `0x11`, the code for the 1st slot in a run.
 
 `0x11` gives the device join channel 0 and no join stagger. That is the best join chance
 the rig offers.
@@ -161,7 +161,8 @@ the rig offers.
 What the retry does:
 
 1. Reads the key page twice and checks that the two reads agree.
-2. Checks that the board is the blessed board this station expects.
+2. Checks that the board holds one of the six rig op-codes. It cannot tell a board from
+   another slot, because a board's op-code depends on the run that blessed it.
 3. Rewrites the key page with op-code `0x11`. The AppKey, JoinEUI and region stay the same.
 4. Reboots the device. The device runs its full self-test again.
 5. Reads the new result. With `-Secure`, a PASS is secured in the same run.

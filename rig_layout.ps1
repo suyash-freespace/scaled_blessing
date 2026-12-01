@@ -1,28 +1,41 @@
 <#
     Canonical rig layout - dot-sourced by every rig script so there is exactly ONE
-    definition of station -> op-code, and ONE of which DUT verdict word each product
-    writes (see the end of this file).
+    op-code table, ONE rule for which station gets which op-code, and ONE definition of
+    which DUT verdict word each product writes (see the end of this file).
 
-    The op-code's LOW nibble IS the physical rig station, and the frequency plan in
-    the high nibble deliberately cycles 1,2,3,1,2,3 across the six stations.
+    The op-code follows the station's RANK in the run, not its physical number. The
+    stations selected for a run are sorted low to high, and the Nth one gets the code
+    for slot N below (Get-RunOpCodes). So -Stations 1,4 gives station 1 0x11 and station
+    4 0x22, and a full six-station run gets exactly this table.
 
-    Do NOT reassign op-codes to put several stations on a common frequency plan.
-    The low nibble also sets the join stagger, ((station - 1) * 2000 ms), which is
-    what keeps six simultaneous OTAA joins from colliding - so changing it to tidy
-    up the plan spread silently breaks the thing the stagger exists for.
+        slot 1 -> 0x11   plan 1   stagger     0 ms
+        slot 2 -> 0x22   plan 2   stagger  2000 ms
+        slot 3 -> 0x33   plan 3   stagger  4000 ms
+        slot 4 -> 0x14   plan 1   stagger  6000 ms
+        slot 5 -> 0x25   plan 2   stagger  8000 ms
+        slot 6 -> 0x36   plan 3   stagger 10000 ms
 
-        station 1 -> 0x11   plan 1   stagger     0 ms
-        station 2 -> 0x22   plan 2   stagger  2000 ms
-        station 3 -> 0x33   plan 3   stagger  4000 ms
-        station 4 -> 0x14   plan 1   stagger  6000 ms
-        station 5 -> 0x25   plan 2   stagger  8000 ms
-        station 6 -> 0x36   plan 3   stagger 10000 ms
+    The low nibble is the slot. It sets the join stagger, ((slot - 1) * 2000 ms), which
+    is what keeps simultaneous OTAA joins from colliding. Each slot is used once per run,
+    so every board in a run still gets its own stagger. The high nibble, the frequency
+    plan, deliberately cycles 1,2,3,1,2,3, so a run of three or fewer boards puts every
+    board on its own plan.
+
+    Do NOT edit the table to put several slots on a common frequency plan, or to give
+    two slots the same low nibble. That silently breaks the thing the stagger exists for.
+
+    Every run now puts its lowest station on 0x11, and a join retry also uses 0x11. Two
+    runs at the same time would join on the same channel with no stagger. The blessing
+    front end allows one run or retry at a time, and that is what keeps this safe.
 
     Source of truth in firmware: the op-code comparisons in products/fso/main.c,
     products/fso/app/device_dut.c and products/fso/lora/lora_app.c, plus
     freq_code = (op_code >> 4) & 0x0F and delay = ((op_code & 0x0F) - 1) * 2000.
 #>
 
+# Keyed by SLOT. A station run on its own, with no run list (flash_device.ps1 called
+# without -RunStations), uses its own number as its slot, so this is also each
+# station's fixed op-code.
 $OPCODE_BY_STATION = @{
     1 = '0x11'
     2 = '0x22'
@@ -43,6 +56,36 @@ function Get-StationOpCode {
         throw "Station $Station is out of range - valid stations are $($VALID_STATIONS -join ', ')."
     }
     return $OPCODE_BY_STATION[$Station]
+}
+
+function Get-RunOpCodes {
+    <#
+      Station -> op-code for ONE run. The stations are sorted low to high, and the Nth
+      one gets the code for slot N: 0x11, 0x22, 0x33, 0x14, 0x25, 0x36.
+
+          -Stations 1,4        1 -> 0x11, 4 -> 0x22
+          -Stations 2,5        2 -> 0x11, 5 -> 0x22
+          -Stations 1..6       the same as Get-StationOpCode for every station
+
+      bless_rig.ps1 calls this for its launch table, and each flash_device.ps1 child
+      calls it with the same list to pick the code it writes. One rule, two callers, so
+      the table the operator sees and the code on the board cannot disagree.
+
+      Takes a list on purpose: a future multi-station join retry can give each board its
+      own slot with this same call, instead of forcing them all to 0x11.
+    #>
+    param([Parameter(Mandatory = $true)][int[]]$Stations)
+    $sorted = @($Stations | Sort-Object -Unique)
+    foreach ($s in $sorted) {
+        if ($VALID_STATIONS -notcontains $s) {
+            throw "Station $s is out of range - valid stations are $($VALID_STATIONS -join ', ')."
+        }
+    }
+    $map = @{}
+    for ($i = 0; $i -lt $sorted.Count; $i++) {
+        $map[$sorted[$i]] = $OPCODE_BY_STATION[$i + 1]
+    }
+    return $map
 }
 
 function Get-OpCodeFacts {
