@@ -857,6 +857,11 @@ time to every device after it had finished. The reads are `HOTPLUG` and never re
 device, so faster polling does not disturb the DUT or the join. Raise the value if a
 marginal probe starts to refuse connects.
 
+Each read has a 10 s limit, `$READ_TIMEOUT_MS`. A read that takes longer is killed and
+counts as a failed read, so the poll tries again. Without the limit, one CLI call that never
+returns can hold the station silent until the 600 s overall cap kills it. The likely
+trigger is a read that lands while a board sleeps between failed join attempts.
+
 The probe is resolved in three steps. An explicit `-SerialNumber` wins. Otherwise the
 script reads this station's row from `rig_devices.csv`. Otherwise it leaves `sn=` off and
 lets the CLI use the only attached probe.
@@ -1432,6 +1437,7 @@ These are the places where a tidy-looking change breaks the rig silently.
 | Keep the DevEUI byte order identical in `flash_device.ps1` and `scan_rig.ps1`. | Two copies exist because the scan reads the UID in process. A wrong order produces a plausible-looking wrong DevEUI and no error. |
 | Keep the `L` suffixes on the verdict masks. | Windows PowerShell types a bare `0xD5000000` as `Int32`, which overflows to a negative value. Every comparison against a real `uint32` then fails, and every device reports a verdict timeout. |
 | Poll the verdict in `HOTPLUG` mode only. | Any reset runs SBSFU, whose `.data` starts at `0x20003400` and overwrites the verdict. |
+| Keep the time limit on each read in `Read-Words`. | The poll checks its deadline only between reads. One CLI call that never returns would hold the station silent until the overall cap. |
 | Keep `$VERDICT_FAULT_NAMES` a list of pairs. | An `[ordered]@{}` indexed by an integer returns the element at that position, not the value for that key. |
 | Keep reading `$p.Process.Handle` after launch. | It is what makes `.ExitCode` readable. Without it every device reports "no exit code". |
 | Keep `@()` around the summary, and `.ToArray()` before `ConvertTo-Json`. | Under `Set-StrictMode -Version Latest`, `.Count` on a lone object throws. PowerShell 5.1 `ConvertTo-Json` throws on a `List[object]`. |

@@ -195,6 +195,13 @@ $RETRY_OPCODE     = 0x11     # station 1: US915 ch 0 / EU868 LC1, zero join stag
 $VERDICT_ADDR = 0x20003400   # .dut_result, STM32WL55JCIX_FLASH.ld
 $UID64        = 0x1FFF7580   # LL_FLASH_GetUDN / GetDeviceID / GetSTCompanyID
 
+# Time limit for ONE SWD read in Read-Words. A normal read takes about 138 ms.
+# Without a limit, one CLI call that never returns blocks the verdict poll for good. The
+# poll checks its deadline only between reads, so the station then sits silent until
+# bless_rig.ps1's overall cap kills it. The likely trigger is a HOTPLUG read that lands
+# while a board sleeps in Stop2 between failed join attempts.
+$READ_TIMEOUT_MS = 10000
+
 # ---- DUT verdict word ------------------------------------------------------
 # The layout, the $VERDICT_* masks and the product rule (Get-VerdictProduct,
 # Get-VerdictMlx) live in rig_layout.ps1, shared with bless_rig.ps1 so the two scripts
@@ -282,8 +289,37 @@ function Read-Words {
     param([uint32]$Address, [int]$Count, [string]$Mode = 'HOTPLUG')
     $c = "port=SWD freq=$Freq mode=$Mode"
     if ($SerialNumber) { $c += " sn=$SerialNumber" }
-    $out = & $CLI -c $c.Split(' ') -r32 ('0x{0:X8}' -f $Address) ($Count * 4)
-    if ($LASTEXITCODE -ne 0) { throw "read at 0x{0:X8} failed (exit $LASTEXITCODE)" -f $Address }
+    $addrHex = '0x{0:X8}' -f $Address
+
+    # A Process, not "& $CLI", so a call that hangs can be killed after $READ_TIMEOUT_MS.
+    # A timed-out read throws like a failed one, so the verdict poll just tries again.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName               = $CLI
+    $psi.Arguments              = "-c $c -r32 $addrHex $($Count * 4)"
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError  = $true
+    $psi.UseShellExecute        = $false
+    $psi.CreateNoWindow         = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    try {
+        # Touching .Handle now keeps .ExitCode readable later. Same trap as bless_rig.ps1.
+        $null = $p.Handle
+        # Read both pipes asynchronously BEFORE waiting. A synchronous ReadToEnd after
+        # WaitForExit deadlocks once the CLI writes more than the pipe buffer holds.
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $null    = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($READ_TIMEOUT_MS)) {
+            try { $p.Kill() } catch { }   # it may exit on its own just before the kill
+            $null = $p.WaitForExit(2000)
+            throw "read at $addrHex timed out after $($READ_TIMEOUT_MS / 1000) s; the CLI call was killed"
+        }
+        $exitCode = $p.ExitCode
+        $out = $outTask.Result -split "`r?`n"
+    }
+    finally {
+        $p.Dispose()
+    }
+    if ($exitCode -ne 0) { throw "read at $addrHex failed (exit $exitCode)" }
     $w = New-Object System.Collections.Generic.List[uint32]
     foreach ($l in $out) {
         if ($l -match '^\s*0x[0-9A-Fa-f]+\s*:\s*(.+)$') {
