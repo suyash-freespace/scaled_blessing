@@ -2,10 +2,10 @@
 
 | Property | Value |
 |----------|-------|
-| **Product** | FSO (Field Sensing & Occupancy) |
+| **Product** | FSO (Field Sensing & Occupancy) and TIM |
 | **Audience** | Operators, production, anyone new to the rig |
 | **Status** | In use |
-| **Last updated** | 2026-09-24 |
+| **Last updated** | 2026-12-01 |
 
 > This is the short version. For parameters, error codes, script internals and service
 > integration, see *Blessing Rig — Scaled Device Provisioning*.
@@ -21,6 +21,19 @@ The rig handles **up to 6 devices at once**. Each device gets its own ST-LINK pr
 own process, so one device cannot stall or fail another.
 
 Measured: **4 devices blessed in 34 seconds**, including four network joins.
+
+---
+
+## Two products
+
+The rig blesses two products, **FSO** and **TIM**. One run blesses one product only.
+
+- FSO is the default. `ONE` is another name for FSO.
+- For TIM boards, add `-Product TIM` to every `bless_rig.ps1` command, retries included.
+- `-Product` picks the firmware image, `BFU_FSO.bin` or `BFU_TIM.bin`. It also picks the
+  pass rules.
+- TIM runs one more self-test check than FSO. It looks for the MLX thermal sensor.
+- The scan and the release work the same way for both products. They take no `-Product`.
 
 ---
 
@@ -87,13 +100,23 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
                 -ReadVerdict -Secure
 ```
 
+For TIM boards, add `-Product TIM`:
+
+```powershell
+.\bless_rig.ps1 -DeviceList .\rig_devices.csv -Stations 1,2,3 -Product TIM -Region US915 `
+                -Keys "1=<key>:<eui>,2=<key>:<eui>,3=<key>:<eui>" `
+                -ReadVerdict -Secure
+```
+
 Then **power cycle the rig.**
 
 **Retry a join failure.** Use this only when the hardware passed and the join failed
-(`0xD5000100`). Run one station at a time, and stay at the bench.
+(`0xD5000100` on FSO, `0xD5400100` or `0xD5420100` on TIM). Run one station at a time,
+and stay at the bench. Use the same `-Product` as the blessing.
 
 ```powershell
 .\bless_rig.ps1 -DeviceList .\rig_devices.csv -Stations 3 -RetryAsStation1 -Secure
+.\bless_rig.ps1 -DeviceList .\rig_devices.csv -Stations 3 -Product TIM -RetryAsStation1 -Secure   # TIM board
 ```
 
 **Release a locked device.** This mass erases the device. Name one station only.
@@ -106,13 +129,14 @@ Then **power cycle the rig.**
 
 ## Pass and fail
 
-The device reports its own result. Four things are checked:
+The device reports its own result. FSO checks four things. TIM checks five:
 
 | Check | Proves |
 |-------|--------|
 | PIR | The motion sensor triggers. |
 | SPI flash | The external flash answers. |
 | KTD I2C | The LED driver answers on I2C. This does **not** prove the LEDs light. |
+| MLX I2C, TIM only | The MLX thermal sensor answers on I2C. This does **not** prove its readings are correct. |
 | Network join | The device joined the LoRaWAN network. |
 
 A device passes only when **every** check passes. There is no partial pass.
@@ -122,6 +146,7 @@ A device passes only when **every** check passes. There is no partial pass.
 | **PASS** | Keys erased, debugger locked, ready to ship. |
 | **FAIL, hardware** | Left fully readable. The result names the failing part. |
 | **FAIL, network join** | Left fully readable. Check the gateway, then retry the join. See *Retrying a join failure*. |
+| **FAIL, wrong firmware** | Left fully readable. The board runs the other product's firmware, or the command used the wrong `-Product`. |
 | **No result** | Left fully readable. The device did not report in time. |
 
 **A failed device is never locked and never erased.** It stays diagnosable, and it can be
@@ -182,6 +207,8 @@ Rules for the operator:
 - **Do not pass `-Keys`, `-Region` or `-FirmwarePath`.** The retry refuses them. It keeps
   the keys that are already on the board.
 - **Do not retry a hardware fault.** A reboot does not fix a bad part.
+- **Use the same `-Product` as the blessing.** The retry does not reflash. A TIM board
+  retried without `-Product TIM` fails as wrong firmware.
 
 **One new risk.** If the key page write fails after the erase, the board has **no keys**.
 The station then reports exit code 3. That board needs a full blessing.
@@ -226,6 +253,8 @@ A dry run also exits 0. Check whether the run was a dry run before reading a 0 a
 | A retry reports exit code 3 | The key page write failed. The board has no keys. Bless it fully. |
 | A retry reports a PIR fault on a good board | Nobody was at the bench to trigger the PIR. Retry again and stay at the bench. |
 | A device times out with no result | It did not reach the application. Reflash it. |
+| A result says `wrong firmware` | The board runs the other product's firmware, or the command has the wrong `-Product`. Check the command first. |
+| A TIM board fails on `MLX I2C` | No thermal sensor answered. Check that the sensor is fitted and seated. |
 | A secured device still answers the debugger | The rig was not power cycled. |
 | A device cannot be connected to at all | It is already locked. Unlock it with `release_device.ps1`. |
 | Probes disappear from USB mid-run | A USB power or hub problem. This is the main production risk on this bench. |

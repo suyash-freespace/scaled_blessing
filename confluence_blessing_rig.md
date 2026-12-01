@@ -2,11 +2,11 @@
 
 | Property | Value |
 |----------|-------|
-| **Product** | FSO (Field Sensing & Occupancy) |
+| **Product** | FSO (Field Sensing & Occupancy) and TIM |
 | **Scope** | Rig operation, join retry, device release, script reference, DUT codes and service integration |
 | **Location** | `C:\Freespace_Projects\Gen4\ScaledBlessing` |
 | **Status** | In use |
-| **Last updated** | 2026-09-24 |
+| **Last updated** | 2026-12-01 |
 
 > This page replaces three earlier pages: *Parallel Device Provisioning*,
 > *Script Reference* and *DUT Error Codes*.
@@ -48,6 +48,23 @@ serial number. One station cannot stall, fail or crash another.
 
 Measured: **4 devices blessed in 34 seconds**, wall clock, including four OTAA joins.
 
+### Products
+
+The rig blesses two products, FSO and TIM. **One run blesses one product.** `-Product` on
+`bless_rig.ps1` names it for every station in the run, retries included.
+
+| `-Product` | Default image | PASS word |
+|------------|---------------|-----------|
+| `FSO`, the default. `ONE` is another name for it. | `BFU_FSO.bin` | `0xD5000000` |
+| `TIM` | `BFU_TIM.bin` | `0xD5400000` or `0xD5420000` |
+
+TIM runs one more DUT check than FSO. It looks for an MLX90640 or MLX90642 thermal sensor
+on I2C, and it names the sensor it found in byte 2 of the verdict word. See section 14.
+
+Everything else is the same for both products: the op-code map, the factory page, the
+keys, securing, the join retry, the scan and the release. The scan and the release take no
+`-Product`, because they neither flash firmware nor read the verdict.
+
 ---
 
 ## 2. The complete flow
@@ -70,8 +87,8 @@ flowchart TD
     Page -->|fail| Bad
     Flash -->|fail| Bad
     Poll -->|no word in 180 s| Bad
-    Poll -->|0xD5 plus fault bits| Bad
-    Poll -->|exactly 0xD5000000| Good[Station PASSED]
+    Poll -->|fault bits or wrong product| Bad
+    Poll -->|PASS word for the product| Good[Station PASSED]
 
     Good --> Gate{Secure this station?}
     Bad --> Gate
@@ -101,12 +118,12 @@ Every branch above maps to one exit code from the station's own process:
 | Factory page write failed | 3 | Erased, no keys. |
 | Firmware write failed | 4 | Erased, keys written, no application. |
 | No verdict in `-VerdictTimeoutSec` | 5 | Fully flashed. The DUT did not report. |
-| Verdict carried fault bits | 6 | Fully flashed and diagnosable. |
-| Verdict was exactly `0xD5000000` | 0 | Fully flashed, joined, ready to secure. |
+| Verdict carried fault bits, or came from the other product's firmware | 6 | Fully flashed and diagnosable. |
+| Verdict was the PASS word for this run's product | 0 | Fully flashed, joined, ready to secure. |
 
 The securing gate is separate from the exit code. A station qualifies only when its
-verdict is exactly `0xD5000000` **and** its exit code is 0 **and** it was not killed by
-the overall timeout.
+verdict is the PASS word for this run's product **and** its exit code is 0 **and** it was
+not killed by the overall timeout. Section 1 lists the PASS words.
 
 ---
 
@@ -179,7 +196,8 @@ retry moves a device to `0x11` for that reason. See section 9.
 | `bless_rig.ps1` | Fan-out and monitor. One child process per selected station. Owns `-Secure` and `-RetryAsStation1`. |
 | `scan_rig.ps1` | Read-only bench scan. Reports each device's DevEUI. |
 | `release_device.ps1` | Regresses one locked device from RDP1 to RDP0. Mass erases it. |
-| `BFU_FSO.bin` | Merged SBSFU and application image. The default firmware for every blessing. |
+| `BFU_FSO.bin` | Merged SBSFU and application image for FSO. The default image for `-Product FSO`. |
+| `BFU_TIM.bin` | Merged SBSFU and application image for TIM. The default image for `-Product TIM`. |
 | `bless.bat` | Operator wrapper for `bless_rig.ps1`, for `cmd.exe`. |
 | `scan.bat` | Operator wrapper for `scan_rig.ps1`, for `cmd.exe`. |
 | `rig_devices.csv` | This bench's `Position,SerialNumber` probe map. **Not portable.** |
@@ -233,9 +251,10 @@ reliable. `-l` can garble serials on this host.
   The path is set four times: `$CLI` in `flash_device.ps1`, the `-ProgrammerCli` default
   in `scan_rig.ps1` and in `release_device.ps1`, and `$CUBE_CLI` in `bless_rig.ps1` for
   `-Secure`. Keep them in step.
-- **Firmware image** at `C:\Freespace_Projects\Gen4\ScaledBlessing\BFU_FSO.bin`, in this
-  folder. It used to be read from the monorepo build output. Copy a new build here before
-  a blessing, or override it per run with `-FirmwarePath`.
+- **Firmware images** in `C:\Freespace_Projects\Gen4\ScaledBlessing`: `BFU_FSO.bin` for
+  FSO and `BFU_TIM.bin` for TIM. `-Product` picks one. They used to be read from the
+  monorepo build output. Copy a new build here before a blessing, or override it per run
+  with `-FirmwarePath`.
 - **Execution policy.** The children are launched with `-ExecutionPolicy Bypass`. The
   parent needs the same. Use `powershell -NoProfile -ExecutionPolicy Bypass -File ...`,
   or run the `.bat` wrappers, which already do this.
@@ -357,8 +376,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bless_rig.ps1 `
   -ReadVerdict -Secure -Json
 ```
 
-Each device is flashed, runs its DUT and reports a verdict. Only the ones reporting exactly
-`0xD5000000` then get their key page erased and RDP1 set. The rest are left alone.
+Each device is flashed, runs its DUT and reports a verdict. Only the ones reporting the
+PASS word for the product then get their key page erased and RDP1 set. The rest are left
+alone.
 **Power cycle the rig afterwards.** RDP1 does not take effect until a power-on reset.
 
 Drop `-Json` for the operator view, which prints a securing table after the summary.
@@ -366,6 +386,21 @@ Drop `-Json` for the operator view, which prints a securing table after the summ
 > `-Stations` must be **comma-separated**. Space-separating (`-Stations 3 4`) makes the `4`
 > bind positionally to the next parameter and fails with a confusing complaint about
 > `-Region`.
+
+### TIM run
+
+Add `-Product TIM`. Everything else is the same as an FSO run.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\bless_rig.ps1 `
+  -DeviceList .\rig_devices.csv -Stations 1,2,3 -Product TIM -Region US915 `
+  -Keys "1=<appKey1>:<joinEui1>,2=<appKey2>:<joinEui2>,3=<appKey3>:<joinEui3>" `
+  -ReadVerdict -Secure -Json
+```
+
+Each station flashes `BFU_TIM.bin` and judges its verdict by the TIM rules. A TIM board that
+still runs FSO firmware reports a clean FSO pass, `0xD5000000`. The rig fails it as
+`wrong firmware`, because that firmware never looked for the MLX sensor.
 
 ### Live output
 
@@ -396,8 +431,9 @@ state, so the UI would otherwise show it mid-step forever.
 ### Summary
 
 Default output is two columns, `Station` and `Verdict`. A station with no verdict word shows
-its result text instead, so the column always says something. `-FullSummary` prints serial,
-op-code, DevEUI, verdict, faults, exit code and result text.
+its result text instead, so the column always says something. A TIM run adds a third
+column, `Mlx`, which names the MLX sensor that answered. `-FullSummary` prints serial,
+op-code, DevEUI, verdict, MLX sensor, faults, exit code and result text.
 
 The summary prefers the structured status file and falls back to scraping the child log.
 Result classification prefers the exit code. When there is no exit code but a verdict was
@@ -482,7 +518,9 @@ All are checked before anything runs. Each one exits 1:
 
 A station is secured only when all three hold:
 
-- Its verdict word is exactly `0xD5000000`, the signature with every fault bit clear.
+- Its verdict word is the PASS word for this run's `-Product`: exactly `0xD5000000` on
+  FSO, or `0xD5400000` or `0xD5420000` on TIM. That is the signature, the right product
+  byte and every fault bit clear. A word from the other product's firmware never qualifies.
 - Its exit code is 0.
 - It was not killed by `-OverallTimeoutSec`.
 
@@ -577,19 +615,24 @@ is a reflash, not a write-off. It then needs a full re-bless.
 ## 9. Retry a join failure
 
 `-RetryAsStation1` is for one case only. The device passed its hardware and failed only
-its join, verdict `0xD5000100`. That board already holds a correct image and correct keys,
-so a full re-bless is not needed.
+its join: verdict `0xD5000100` on FSO, `0xD5400100` or `0xD5420100` on TIM. That board
+already holds a correct image and correct keys, so a full re-bless is not needed.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\bless_rig.ps1 `
   -DeviceList .\rig_devices.csv -Stations 3 -RetryAsStation1 -Secure
 ```
 
+**Pass the same `-Product` as the blessing.** Add `-Product TIM` for a TIM board. A retry
+does not reflash, so the rig cannot learn the product from the board. A TIM board retried
+without `-Product TIM` is judged as FSO and fails as `wrong firmware`.
+
 The retry changes one byte: the op-code, to `0x11`. That gives the device join channel 0
 and no join stagger, the best join chance in the op-code map. See section 3.
 
-When a DUT fails on the join alone, `flash_device.ps1` prints this command in its output.
-It does not print it when a hardware bit is also set.
+When a DUT fails on the join alone, `flash_device.ps1` prints this command in its output,
+with the run's `-Product` already in it. It does not print it when a hardware bit is also
+set.
 
 ### What runs
 
@@ -746,7 +789,7 @@ the board in the slot has been identified. That forces two phases per station:
                    register (DevEUI, JoinEUI, AppKey) with the LNS
                    ...wait for confirmation...
 
-3  bless           bless_rig.ps1 -Stations N -Keys "N=<appKey>:<joinEui>" `
+3  bless           bless_rig.ps1 -Stations N -Product P -Keys "N=<appKey>:<joinEui>" `
                                  -ReadVerdict -Secure
                    erase -> factory page -> firmware -> hardRst -> DUT -> verdict
 
@@ -756,11 +799,13 @@ the board in the slot has been identified. That forces two phases per station:
                    FAILED stations are not touched at all
 
 5  result          PASS -> keep the LNS device; power cycle the rig so RDP1 applies
-                   FAIL, join only (0xD5000100) -> keep the LNS device; retry:
-                        bless_rig.ps1 -Stations N -RetryAsStation1 -Secure
+                   FAIL, join only (join bit alone) -> keep the LNS device; retry:
+                        bless_rig.ps1 -Stations N -Product P -RetryAsStation1 -Secure
                         same keys, so no new registration is needed
                    FAIL, hardware -> delete that LNS device; a re-bless mints new keys
 ```
+
+`P` is `FSO` or `TIM`. Use the same value in the blessing and the retry.
 
 Steps 3 and 4 are **one invocation**. Securing in a second call would leave a window in
 which a passed device still holds readable keys.
@@ -801,11 +846,12 @@ surfaces as an insert failure rather than two devices quietly sharing a root key
 | `-DeviceList` | *required* | CSV describing the rig. |
 | `-Stations` | all rows | Stations to run, comma-separated. |
 | `-Region` | per-CSV / `US915` | One region for the whole run. Overrides the CSV column. |
+| `-Product` | `FSO` | `FSO` or `TIM`, for every station in the run. `ONE` means `FSO`. Picks each station's default image and the verdict rules. Pass the same value on a retry. See section 1. |
 | `-Keys` | none | Per-station key material. See section 7. |
 | `-ReadVerdict` | off | Wait for each DUT verdict and report it. |
 | `-Secure` | off | **Production.** Clear the key page and set RDP1 on the devices that passed. Requires `-ReadVerdict`, refuses `-NoWait`. |
 | `-RetryAsStation1` | off | Retry the join on one blessed station as op-code `0x11`. No mass erase, no firmware write. Implies `-ReadVerdict`. Refuses `-Keys`, `-Region` and `-FirmwarePath`. See section 9. |
-| `-FirmwarePath` | script default | Image for every station. |
+| `-FirmwarePath` | from `-Product` | Image for every station. Overrides the image `-Product` picks. |
 | `-LogDir` | `%TEMP%\fso_rig\<timestamp>` | Per-station stdout and stderr. |
 | `-KeepLogs` | off | Keep the run directory instead of deleting it. |
 | `-StatusDir` | `<LogDir>\status` | Where the `station<N>.json` files land. |
@@ -832,8 +878,9 @@ parameters are parsed by hand.
 | `-AppKey` | `2B7E151628AED2A6ABF7158809CF4F3C` | 32 hex characters, MSB first, as the LNS shows it. |
 | `-JoinEui` | `0E0D0D010E01020E` | 16 hex characters, MSB first. |
 | `-Region` | `US915` | One of the ten supported region names. |
+| `-Product` | `FSO` | `FSO` or `TIM`. `ONE` means `FSO`. Picks the default image and the verdict rules. |
 | `-SerialNumber` | from the CSV | Explicit probe serial. Wins over the device list. |
-| `-FirmwarePath` | `BFU_FSO.bin` | Image flashed to `0x08000000`. |
+| `-FirmwarePath` | `BFU_FSO.bin` or `BFU_TIM.bin`, from `-Product` | Image flashed to `0x08000000`. |
 | `-Freq` | `24000` | SWD clock in kHz. |
 | `-ReadVerdict` | off | Poll the DUT verdict word and report pass or fail. |
 | `-VerdictTimeoutSec` | `180` | Verdict poll budget. |
@@ -969,16 +1016,35 @@ STM32_Programmer_CLI.exe -c port=SWD freq=24000 mode=HOTPLUG sn=<probe> -r8 0x08
 
 ## 14. DUT verdict codes
 
-One 32-bit word at `0x20003400`. The rig reads it over SWD.
+One 32-bit word at `0x20003400`. The rig reads it over SWD. FSO and TIM use the same
+address and the same layout.
 
 ```
  31    24 | 23    16 | 15     8 | 7      0
-   0xD5   |   0x00   |  stage 2 |  stage 1
-signature   reserved   faults     faults
+   0xD5   | product  |  stage 2 |  stage 1
+signature   / MLX      faults     faults
 ```
 
-A word counts as a verdict only when the signature byte is `0xD5` and the reserved byte is
-zero. Pass or fail is then the fault bits alone. Zero faults means pass.
+Byte 2 names the product that wrote the word:
+
+| Byte 2 | Product | Meaning |
+|--------|---------|---------|
+| `0x00` | FSO | FSO has no MLX check, so this byte is always zero. |
+| `0x40` | TIM | An MLX90640 answered. Bit 3 is clear. |
+| `0x42` | TIM | An MLX90642 answered. Bit 3 is clear. |
+| `0x01` | TIM | No MLX sensor answered. Bit 3 is set. |
+
+A word counts as a verdict only when the signature byte is `0xD5` and byte 2 is one of
+these four values. On TIM, byte 2 and bit 3 must also agree. Any other word is stale RAM.
+
+Pass or fail is then decided in two steps:
+
+1. The word must come from this run's product. A verdict from the other product's
+   firmware is a fail, whatever its fault bits say. See *Wrong firmware* below.
+2. Zero fault bits means pass.
+
+`Get-VerdictProduct` in `rig_layout.ps1` holds this rule. `flash_device.ps1` and
+`bless_rig.ps1` both call it.
 
 ### Fault bits
 
@@ -987,15 +1053,15 @@ zero. Pass or fail is then the fault bits alone. Zero faults means pass.
 | 0 | `0x0001` | PIR | No trigger seen in the 15 x 500 ms window |
 | 1 | `0x0002` | SPI flash | `Ext_Flash_DUT()` failed |
 | 2 | `0x0004` | KTD2026 | No I2C ACK from the LED driver |
-| 3 | `0x0008` | — | **Reserved. Never set on FSO.** Do not reuse it. |
+| 3 | `0x0008` | MLX I2C, TIM only | No MLX90640 or MLX90642 answered on I2C. Never set on FSO. |
 | 4-7 | — | spare | Future stage-1 parts |
 | 8 | `0x0100` | OTAA join | Join was attempted and got no accept |
 | 9-15 | — | spare | Future stage-2 checks |
 
-Bits 0-2 and bit 8 are the only bits FSO ever sets. Bit 3 stays reserved so the bit list
-holds one meaning per bit as more parts are added.
+FSO sets only bits 0-2 and bit 8. TIM also sets bit 3. Bit 3 has no meaning on FSO, so an
+FSO word with bit 3 set is reported as an unknown fault bit.
 
-### Every code the rig returns
+### Every FSO code
 
 | Code | Meaning | Action |
 |------|---------|--------|
@@ -1012,10 +1078,28 @@ holds one meaning per bit as more parts are added.
 
 Ten values. That is the complete list for FSO.
 
+### Every TIM code
+
+A TIM code is an FSO code with the MLX sensor in byte 2. When a sensor answered, byte 2 is
+`0x40` or `0x42`, and the low 16 bits mean exactly what they mean on FSO. When no sensor
+answered, byte 2 is `0x01` and bit 3 is set.
+
+| Code | Meaning | Action |
+|------|---------|--------|
+| `0xD5400000` | **PASS**, MLX90640 | Ship the board. |
+| `0xD5420000` | **PASS**, MLX90642 | Ship the board. |
+| `0xD5400100`, `0xD5420100` | Hardware passed, OTAA join failed | Check gateway reach and LNS registration. Retry with `-Product TIM`. |
+| `0xD5400001` to `0xD5400007`, and the same with `42` | Sensor found, but PIR, SPI flash or KTD2026 failed. Read the last digit as on FSO. | Reject. |
+| `0xD5010008` | No MLX sensor answered. Nothing else failed. | Reject. Check that the sensor is fitted, and check its I2C bus. |
+| `0xD5010009` to `0xD501000F` | No MLX sensor, and PIR, SPI flash or KTD2026 failed too. Subtract 8 from the last digit and read it as on FSO. | Reject. |
+
+The summary table and the status file name the sensor that answered: `MLX90640`,
+`MLX90642` or `none`.
+
 ### Reading a code by eye
 
 The last hex digit is the hardware result. Add the parts up.
-**PIR = 1, SPI flash = 2, KTD2026 = 4.**
+**PIR = 1, SPI flash = 2, KTD2026 = 4**, and on TIM **MLX = 8**.
 
 | Digit | Parts | Digit | Parts |
 |-------|-------|-------|-------|
@@ -1024,15 +1108,18 @@ The last hex digit is the hardware result. Add the parts up.
 | `3` | PIR + flash | `7` | all three |
 | `4` | KTD | | |
 
-A `1` in the third-from-last position is the join: `0xD5000100`.
+On TIM, a last digit of 8 or higher means no MLX sensor answered.
+
+A `1` in the third-from-last position is the join: `0xD5000100`, or `0xD5400100` on TIM.
 
 ### The join rule
 
-**If any of bits 0-2 is set, the join was never attempted.**
+**If any of bits 0-2 is set, or bit 3 on TIM, the join was never attempted.**
 
 `main.c` gates the join on `g_bHwDutPassed`. On a hardware failure, `b_loraJoinFlag` stays
 false because nothing tried, not because the join failed. The join bit is therefore
-meaningful only on `0xD5000100`, where the hardware passed.
+meaningful only where the hardware passed: `0xD5000100` on FSO, `0xD5400100` or
+`0xD5420100` on TIM.
 
 Report "join not attempted" for any code with a hardware bit set. Never report "join
 failed". This is why `0xD5000107` is a code you will never see.
@@ -1046,12 +1133,28 @@ the 3V3 path feeding the LED anode rail.
 
 Label this fault "KTD I2C", not "LED", so `0xD5000000` is never read as an LED pass.
 
+The MLX check on TIM has the same limit. Bit 3 clear means an MLX sensor answered on I2C.
+It does not prove that the sensor's readings are correct. That is why the fault is named
+"MLX I2C".
+
+### Wrong firmware
+
+A verdict from the other product's firmware is a fail, whatever its fault bits say.
+
+- FSO firmware on a TIM board writes `0xD5000000`. That is a clean FSO pass from firmware
+  that never looked for the MLX sensor.
+- TIM firmware on an FSO board finds no MLX sensor and writes `0xD5010008`.
+
+The fault reads `wrong firmware (FSO verdict on a TIM run)`, or the reverse.
+`flash_device.ps1` then tells the operator to reflash with the right image or to pass the
+right `-Product`.
+
 ### The pass word gates production securing
 
 `bless_rig.ps1 -Secure` erases the key page and sets RDP1 on a station only when its
-verdict word is exactly `0xD5000000` **and** its exit code is 0. Every other value in the
-table above, `0x00000000` for "still running" included, leaves the device untouched and
-fully readable.
+verdict word is the PASS word for this run's product **and** its exit code is 0. That is
+exactly `0xD5000000` on FSO, and `0xD5400000` or `0xD5420000` on TIM. Every other value,
+`0x00000000` for "still running" included, leaves the device untouched and fully readable.
 
 There is no tolerance in that test. A device with any fault bit set keeps its keys in flash
 and keeps its debug access, so it can be diagnosed and re-blessed. A device that passes is
@@ -1070,6 +1173,7 @@ of a value that proves nothing about the hardware.
 | `0x00000001` | **Pre-coded pass.** Firmware built before the coded scheme. Not accepted. |
 | `0x00000002` | **Pre-coded fail.** Not accepted. |
 | anything else with a high byte that is not `0xD5` | Stale RAM. Not a verdict. |
+| `0xD5` with any other byte 2, or a TIM byte 2 that disagrees with bit 3 | Stale RAM. Not a verdict. |
 
 A code carrying a bit the rig has no name for is reported as `unknown fault bits 0xNNNN`
 and counts as a **fail**. That is deliberate. Newer firmware read by an older rig must fail
@@ -1083,7 +1187,8 @@ future scheme that uses small integers.
 
 ### Memory map around the word
 
-Verified against `FSO.map` and a live SWD read.
+Verified against `FSO.map` and a live SWD read. TIM's linker script,
+`products/tim/ide/STM32WL55JCIX_FLASH.ld`, defines the same `DUT_RESULT` region.
 
 | Address | Owner | Notes |
 |---------|-------|-------|
@@ -1125,7 +1230,7 @@ code that depends on it.
 | 3 | Factory page write failed. |
 | 4 | Firmware write failed. |
 | 5 | Verdict timeout. No verdict within `-VerdictTimeoutSec`. |
-| 6 | **DUT fail.** The verdict code says which part. |
+| 6 | **DUT fail.** The verdict code says which part, or that the board runs the other product's firmware. |
 
 Exit code 6 covers every fault combination. Splitting it per fault would need eight codes.
 The decoded fault list belongs in the message and the status file instead.
@@ -1204,12 +1309,14 @@ blessing.
   "serialNumber": "001900393234510733353533",
   "devEui": "0080E1150636DF36",
   "region": "EU868",
+  "product": "FSO",
   "step": "WAIT_VERDICT",
   "state": "running",
   "message": "DUT running; last read 0x00000000",
   "exitCode": null,
   "verdict": "",
   "faults": [],
+  "mlx": "",
   "pid": 12345,
   "startedUtc": "2026-09-09T09:14:02.1234567Z",
   "updatedUtc": "2026-09-09T09:14:49.7654321Z",
@@ -1224,6 +1331,8 @@ blessing.
 | `devEui` | Available from the `DEVEUI` step onward, before anything is erased. |
 | `verdict` | Raw verdict word as hex, once one has been read. |
 | `faults` | Decoded fault names for that word. |
+| `product` | `FSO` or `TIM`, the run's `-Product`. `ONE` is reported as `FSO`. |
+| `mlx` | TIM only. The MLX sensor that answered: `MLX90640`, `MLX90642` or `none`. Empty on FSO, and empty until a verdict is read. |
 | `exitCode` | Null until the run ends. |
 | `elapsedSec` | Seconds since this station's own process started. |
 
@@ -1247,11 +1356,11 @@ shadowing `Write-Host` with an empty function.
 {
   "stations": [
     { "station": 2, "serialNumber": "0051...3634", "devEui": "0080E1150636D6B5",
-      "verdict": "0xD5000000", "exitCode": 0, "passed": true, "killed": false,
-      "rdp1": "passed" },
+      "verdict": "0xD5000000", "verdictProduct": "FSO", "exitCode": 0, "passed": true,
+      "killed": false, "rdp1": "passed" },
     { "station": 3, "serialNumber": "0050...3532", "devEui": "0080E1150636C932",
-      "verdict": "0xD5000001", "exitCode": 6, "passed": false, "killed": false,
-      "rdp1": "skipped" }
+      "verdict": "0xD5000001", "verdictProduct": "FSO", "exitCode": 6, "passed": false,
+      "killed": false, "rdp1": "skipped" }
   ],
   "total": 2, "passed": 1, "failed": 1,
   "secureRequested": true, "secured": 1, "secureFailed": 0
@@ -1270,6 +1379,11 @@ caller can parse unconditionally whenever the exit code is 0.
 
 `verdict` is `""` when no verdict word was read. `exitCode` then says why. `killed` marks a
 station stopped by `-OverallTimeoutSec`, the one case where `exitCode` can be `null`.
+
+`verdictProduct` is the product that wrote the verdict word, `FSO` or `TIM`. It is `null`
+when there is no verdict word. A value that differs from the run's `-Product` means the
+board runs the wrong firmware. The rig sends it so the consumer needs no copy of the byte 2
+rule. The MLX sensor name is not in this document. Read `mlx` from `station<N>.json`.
 
 `opCode`, `faults` and `result` are left out on purpose.
 The op-code is not fixed per station. It follows the station's rank in the run (section
@@ -1323,35 +1437,39 @@ The counts mirror the exit code. **`failed > 0` is exactly when this script exit
 ### Decoding a verdict in Node
 
 ```js
-const p = spawn('powershell.exe', [ /* ... */, '-ReadVerdict', '-Secure', '-Json' ]);
+const PRODUCT = 'TIM';   // the run's -Product: 'FSO' or 'TIM'. Send 'FSO' for ONE.
+const p = spawn('powershell.exe', [ /* ... */, '-Product', PRODUCT, '-ReadVerdict', '-Secure', '-Json' ]);
 let buf = '';
 p.stdout.on('data', d => buf += d);
 p.on('close', code => {
   if (code === 1) throw new Error('rig setup error');   // stdout is empty
   const r = JSON.parse(buf);
   for (const s of r.stations) {
-    console.log(s.station, s.verdict, decodeFaults(s.verdict), s.rdp1);
+    console.log(s.station, s.verdict, decodeFaults(s.verdict, s.verdictProduct), s.rdp1);
   }
 });
 
-// Verdict word: 0xD5 signature | reserved | stage-2 faults | stage-1 faults.
-// Zero fault bits means pass.
+// Verdict word: 0xD5 signature | product/MLX byte | stage-2 faults | stage-1 faults.
+// The rig decodes byte 2 itself and sends the result as verdictProduct, so this code
+// does not decode byte 2. Zero fault bits from the right product means pass.
 const FAULT_BITS = [
   [0x0001, 'PIR'], [0x0002, 'SPI flash'], [0x0004, 'KTD I2C'], [0x0100, 'OTAA join'],
 ];
+const TIM_FAULT_BITS = [[0x0008, 'MLX I2C']];        // bit 3 has no meaning on FSO
 
-function decodeFaults(verdict) {
+function decodeFaults(verdict, verdictProduct) {
   if (!verdict) return ['no verdict'];
-  const w = parseInt(verdict, 16) >>> 0;              // >>> 0 keeps it unsigned
-  if ((w & 0xFF000000) >>> 0 !== 0xD5000000) {
-    return ['not a verdict'];                         // includes pre-coded 1 and 2
+  if (!verdictProduct) return ['not a verdict'];      // includes pre-coded 1 and 2
+  const named = [];
+  if (verdictProduct !== PRODUCT) {
+    named.push(`wrong firmware (${verdictProduct} verdict on a ${PRODUCT} run)`);
   }
-  const bits = w & 0xFFFF;
-  if (bits === 0) return [];                          // pass
-  const named = FAULT_BITS.filter(([b]) => bits & b).map(([, n]) => n);
-  const unknown = bits & ~FAULT_BITS.reduce((a, [b]) => a | b, 0) & 0xFFFF;
+  const known = verdictProduct === 'TIM' ? FAULT_BITS.concat(TIM_FAULT_BITS) : FAULT_BITS;
+  const bits = (parseInt(verdict, 16) >>> 0) & 0xFFFF; // >>> 0 keeps it unsigned
+  named.push(...known.filter(([b]) => bits & b).map(([, n]) => n));
+  const unknown = bits & ~known.reduce((a, [b]) => a | b, 0) & 0xFFFF;
   if (unknown) named.push(`unknown bits 0x${unknown.toString(16)}`);
-  return named;
+  return named;                                       // empty means pass
 }
 ```
 
@@ -1456,6 +1574,9 @@ These are the places where a tidy-looking change breaks the rig silently.
 | Keep the double read and the key checks before the retry's page erase. | A corrupt read written back gives keys the LNS never saw. The device then fails every join, and it looks like a gateway fault. |
 | Keep the retry on page 127 only. | Page 126 holds the LoRaWAN NVM. Erasing it resets DevNonce, and the LNS can reject the join as a replay. |
 | Keep one verdict poll for blessing and retry. | A second decode is how a retry would start to pass boards the rig failed. |
+| Keep `Get-VerdictProduct` in `rig_layout.ps1` the only product decode. | `flash_device.ps1` and `bless_rig.ps1` both use it. A second copy would let the securing gate accept a word that the poll rejected. |
+| Fail a verdict from the other product's firmware. | FSO firmware on a TIM board writes a clean FSO pass. That firmware never looked for the MLX sensor. |
+| Pass `-Product` to every station, retries included. | A retry does not reflash. Without `-Product TIM`, a TIM board is judged as FSO and fails as wrong firmware. |
 | Do not name the retry's AppKey variable `$appKey`. | PowerShell names are case-insensitive. It would bind to the `[ValidatePattern]` `$AppKey` parameter and throw. This was seen on hardware. |
 | Keep `release_device.ps1` to one station per run. | Each release destroys a provisioned board. |
 | Report `released: true` only when RDP and the blank flash both read back. | An option byte that moved while the flash did not is a board that may still hold its image. |
@@ -1481,7 +1602,10 @@ These are the places where a tidy-looking change breaks the rig silently.
 | Verdict reads `0x00005776` forever | Something reset the device. A verdict read must use `mode=HOTPLUG`. |
 | `DUT FAIL` with all hardware checks passing | The OTAA join failed. The mass erase forces a fresh join, so a gateway must be reachable **and** the keys must already be registered against that DevEUI. |
 | An `OTAA join` fault on every device | Same cause, rig-wide. Check the gateway first. |
-| An `OTAA join` fault on one device, hardware passed | Retry it: `bless_rig.ps1 -Stations N -RetryAsStation1 -Secure`. Do not reflash it. |
+| An `OTAA join` fault on one device, hardware passed | Retry it: `bless_rig.ps1 -Stations N -RetryAsStation1 -Secure`, with the blessing's `-Product`. Do not reflash it. |
+| `wrong firmware (FSO verdict on a TIM run)` | The board runs FSO firmware. On a retry, check first that the command did not leave out `-Product TIM`. Otherwise reflash with `BFU_TIM.bin`. |
+| `wrong firmware (TIM verdict on a FSO run)` | The board runs TIM firmware. If it is a TIM board, pass `-Product TIM`. Otherwise reflash with `BFU_FSO.bin`. |
+| A TIM board fails on `MLX I2C`, verdict `0xD50100xx` | No MLX sensor answered. Check that the sensor is fitted, and check its I2C bus. The join was not attempted. |
 | Retry refused: `-RetryAsStation1 runs ONE station at a time` | More than one station was selected. Retry them one by one. |
 | Retry refused: `-Keys cannot be combined with -RetryAsStation1` | Drop `-Keys`, `-Region` or `-FirmwarePath`. A retry keeps the keys on the board. |
 | Retry refused: `factory page read is not stable` | Two page reads disagreed. Drop `-Freq` to 8000 and retry. Nothing was written. |
@@ -1498,7 +1622,7 @@ These are the places where a tidy-looking change breaks the rig silently.
 | Probes vanish from USB mid-run | Recurring on this bench with 5-6 STLINK-V3SETs. A USB power or hub topology problem, not a script one. Treat as the main production risk. |
 | `-Secure` refused before anything ran | It requires `-ReadVerdict` and refuses `-NoWait`. The message names which one. Nothing was flashed. |
 | Exit 3 and `rdp1` says `failed` | The RDP write failed on that station. Read the `Message` column. The device is unlocked and, if its erase succeeded, blank. |
-| `rdp1` says `skipped` on a device you expected to lock | The gate is exactly `0xD5000000` with exit 0. Any fault bit, a verdict timeout, or a run without `-ReadVerdict` means skipped. |
+| `rdp1` says `skipped` on a device you expected to lock | The gate is the PASS word for the run's product with exit 0. Any fault bit, a wrong-firmware verdict, a verdict timeout, or a run without `-ReadVerdict` means skipped. |
 | A device secured this run still answers the debugger | Expected until a power cycle. Option bytes load on reset only. |
 | Cannot connect to a device secured earlier | Expected. It is at RDP1. Run `release_device.ps1 -Stations N`, which mass erases it, or unlock from the STM32CubeProgrammer GUI. |
 | Securing table shows `Cleared False` / `Locked True` | **Do not ship it.** The keys are still in flash behind RDP1. Run `release_device.ps1` and re-bless. |
@@ -1513,8 +1637,7 @@ These are the places where a tidy-looking change breaks the rig silently.
 | Keys passed on the command line | Visible in the process list to anything on the host. Acceptable for bring-up. Production key material wants stdin or a locked-down file. |
 | `-Secure` verifies nothing | `rdp1` means "the programmer returned 0". No page read-back, no option-byte read-back. An erase that returned 0 without taking effect would ship a locked board with live keys, and no output would say so. |
 | A failed erase is invisible under `-Json` | `rdp1` reports the lock only. Only the operator view shows the `Cleared` column and the red warning. |
-| Individual fault bits not each provoked | The `0xD5000000` pass word and the fail path have both been seen on hardware. A first sighting of a specific fault code is still worth confirming against the board. |
-| `products/tim/app/device_dut.h` | Still carries the stale `REGION_FLASH_ADDR 0x0803F840`. TIM is otherwise unaffected. |
+| Individual fault bits not each provoked | The `0xD5000000` pass word and the fail path have both been seen on hardware. A first sighting of a specific fault code is still worth confirming against the board. This applies to the TIM codes too. |
 | No `-ExpectDevEui` guard | Deliberate. Boards leave the rig only after PASS or FAIL, so there is no swap window between the DevEUI read and the flash. |
 | A retry can strand a board with no keys | If the probe drops or the process dies between the page erase and the write, the keys are lost. The board then needs a full blessing. |
 | A retry re-runs the PIR check | An operator must be at the bench. An unattended retry fails a good board on PIR. |
@@ -1527,9 +1650,10 @@ These are the places where a tidy-looking change breaks the rig silently.
   in `bless_rig.ps1`. A fifth copy lives outside the repo, in `enable_security.bat`'s
   `setenv.bat`. **That reaches the limit the repo rule set.** Move the path into
   `rig_layout.ps1`.
-- **The firmware path is hardcoded** in `flash_device.ps1` as `$FIRMWARE_IMAGE`. It now
-  points at `BFU_FSO.bin` in this folder, not at the monorepo build output. Copy each new
-  build here. The path is overridable per run with `-FirmwarePath`.
+- **The firmware paths are hardcoded** in `flash_device.ps1`, in `$FIRMWARE_IMAGES`. There
+  is one image per product, `BFU_FSO.bin` and `BFU_TIM.bin`, both in this folder and not
+  in the monorepo build output. Copy each new build here. The path is overridable per run
+  with `-FirmwarePath`.
 - **The DevEUI byte order exists twice**, in `flash_device.ps1` and `scan_rig.ps1`.
   `release_device.ps1` does not report a DevEUI, so that a third copy is not needed.
 - **`rig_devices.csv` is bench-specific** and holds real probe serials. Only
